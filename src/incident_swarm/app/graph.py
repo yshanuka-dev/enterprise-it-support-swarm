@@ -15,9 +15,25 @@ from incident_swarm.app.state import SwarmState
 DEFAULT_LIMITS = {"max_hops": 8, "max_tool_retries": 3}
 
 
-def build_graph(services: Services | None = None, limits: dict[str, float] | None = None,
-                checkpointer=None):
-    """Compile the swarm. The checkpointer keeps per-session state (Postgres in prod, MemorySaver in tests)."""
+def build_graph(
+    services: Services | None = None,
+    limits: dict[str, float] | None = None,
+    checkpointer=None,
+):
+    """Compile the LangGraph multi-agent incident resolution swarm.
+
+    Wires the state graph through Intake, CAG Fast Path, L1 Triage Router,
+    Type 1 & Type 2 Handlers, L2 Telemetry Investigator, and L3 Runbook Resolver.
+    Enforces loop guards (max hops and tool retry limits) before terminating at writeback.
+
+    Args:
+        services: Service collaborators (CAG lookup, metrics tool, runbook search, procedural search).
+        limits: Execution limits including max_hops and max_tool_retries.
+        checkpointer: State checkpointer for conversation memory (Postgres in prod, MemorySaver in tests).
+
+    Returns:
+        CompiledStateGraph: The compiled executable multi-agent LangGraph workflow.
+    """
     limits = {**DEFAULT_LIMITS, **(limits or {})}
     nodes = Nodes(services or Services(), limits)
     graph = StateGraph(SwarmState)

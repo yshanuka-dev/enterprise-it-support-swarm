@@ -5,12 +5,18 @@ from fastapi.testclient import TestClient
 from langgraph.errors import GraphRecursionError
 
 from incident_swarm.app.api import create_app
+from incident_swarm.app.chat_history import InMemoryChatHistoryStore
 from incident_swarm.config import Settings
 
 
 @pytest.fixture
-def client():
-    return TestClient(create_app(settings=Settings.model_construct()))
+def history_store():
+    return InMemoryChatHistoryStore()
+
+
+@pytest.fixture
+def client(history_store):
+    return TestClient(create_app(settings=Settings.model_construct(), history_store=history_store))
 
 
 def test_health(client):
@@ -33,6 +39,50 @@ def test_session_continues_across_requests(client):
     first = client.post("/chat", json={"message": "it's broken"}).json()
     second = client.post("/chat", json={"message": "the checkout API is slow", "session_id": first["session_id"]}).json()
     assert second["ticket_id"] == first["ticket_id"] and second["ticket_type"] == "service_degradation"
+
+
+def test_employee_chat_history_lists_and_reloads_conversation(client):
+    first = client.post(
+        "/chat",
+        json={"message": "How do I reset my VPN?", "employee_id": "EMP-0001"},
+    ).json()
+    second = client.post(
+        "/chat",
+        json={
+            "message": "I still cannot connect",
+            "employee_id": "EMP-0001",
+            "session_id": first["session_id"],
+        },
+    ).json()
+
+    history = client.get("/chat/history", params={"employee_id": "EMP-0001"})
+    assert history.status_code == 200
+    assert len(history.json()["conversations"]) == 1
+    assert history.json()["conversations"][0]["session_id"] == first["session_id"]
+
+    conversation = client.get(
+        f"/chat/history/{first['session_id']}",
+        params={"employee_id": "EMP-0001"},
+    )
+    assert conversation.status_code == 200
+    messages = conversation.json()["messages"]
+    assert [message["role"] for message in messages] == ["user", "assistant", "user", "assistant"]
+    assert messages[2]["content"] == "I still cannot connect"
+    assert second["session_id"] == first["session_id"]
+
+    assert client.get(
+        f"/chat/history/{first['session_id']}",
+        params={"employee_id": "EMP-0002"},
+    ).status_code == 404
+    assert client.get("/chat/history", params={"employee_id": "EMP-0002"}).json()["conversations"] == []
+
+
+def test_history_requires_employee_id_format(client):
+    assert client.get("/chat/history", params={"employee_id": "not-an-id"}).status_code == 422
+    assert client.post(
+        "/chat",
+        json={"message": "Hello", "employee_id": "not-an-id"},
+    ).status_code == 422
 
 
 @pytest.mark.parametrize("payload", [{"message": ""}, {}, {"message": "x" * 4001}, {"message": "hi", "channel": "fax"}])

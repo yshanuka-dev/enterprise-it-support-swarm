@@ -4,13 +4,18 @@
 # =============================================================================
 
 # --- Stage 1: Builder ---
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS builder
+# Use the standard Python image instead of the GHCR-hosted uv image because some
+# environments (including this one) cannot resolve ghcr.io through Docker's proxy/DNS.
+FROM python:3.12-slim-bookworm AS builder
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app
+
+# Install uv from PyPI so the build works in environments where ghcr.io is blocked.
+RUN python -m pip install --no-cache-dir --upgrade pip uv
 
 # Install build dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \

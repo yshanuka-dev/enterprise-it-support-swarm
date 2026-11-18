@@ -12,13 +12,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from langgraph.errors import GraphRecursionError
 from livekit import api as livekit_api
 from pydantic import BaseModel, Field
 
 from incident_swarm.app import tracing
+from incident_swarm.app.chat_history import ChatHistoryStore
 from incident_swarm.app.graph import build_graph
 from incident_swarm.app.nodes import (
     Services,
@@ -38,6 +39,7 @@ class ChatRequest(BaseModel):
 
     message: str = Field(min_length=1, max_length=4000)
     session_id: str | None = None
+    employee_id: str | None = Field(default=None, pattern=r"^EMP-\d{4}$")
     channel: Literal["chat", "voice"] = "chat"
 
 
@@ -88,7 +90,7 @@ def default_services() -> Services:
     )
 
 
-def create_app(graph=None, settings: Settings | None = None) -> FastAPI:
+def create_app(graph=None, settings: Settings | None = None, history_store=None) -> FastAPI:
     """Build the app. Tests pass their own graph; production uses the defaults."""
     if settings is None:
         try:
@@ -98,6 +100,7 @@ def create_app(graph=None, settings: Settings | None = None) -> FastAPI:
             settings = Settings.model_construct()
     limits = load_model_config().limits
     compiled = graph or build_graph(default_services(), limits)
+    history = history_store or ChatHistoryStore(getattr(settings, "database_url", None))
     max_hops = int(limits["max_hops"])
 
     @asynccontextmanager
@@ -124,6 +127,30 @@ def create_app(graph=None, settings: Settings | None = None) -> FastAPI:
         """Liveness check used by the load balancer."""
         return {"status": "ok", "version": VERSION, "tracing": bool(
             getattr(settings, "langfuse_public_key", None))}
+
+    @app.get("/chat/history")
+    def list_chat_history(employee_id: str = Query(pattern=r"^EMP-\d{4}$")) -> dict:
+        """List recent conversations for an employee ID (prototype identity, not authentication)."""
+        try:
+            return {"conversations": history.list_conversations(employee_id)}
+        except Exception:
+            log.exception("Could not load chat history")
+            raise HTTPException(status_code=503, detail="chat history is unavailable") from None
+
+    @app.get("/chat/history/{session_id}")
+    def get_chat_history(
+        session_id: str,
+        employee_id: str = Query(pattern=r"^EMP-\d{4}$"),
+    ) -> dict:
+        """Load a conversation only when it is associated with the requested employee ID."""
+        try:
+            conversation = history.get_conversation(employee_id, session_id)
+        except Exception:
+            log.exception("Could not load chat session %s", session_id)
+            raise HTTPException(status_code=503, detail="chat history is unavailable") from None
+        if conversation is None:
+            raise HTTPException(status_code=404, detail="conversation not found")
+        return conversation
 
     @app.get("/voice/token", response_model=VoiceTokenResponse)
     def voice_token(
@@ -161,12 +188,29 @@ def create_app(graph=None, settings: Settings | None = None) -> FastAPI:
     def chat(req: ChatRequest) -> ChatResponse:
         """Run one turn through the swarm. The same session_id continues the same conversation."""
         session_id = req.session_id or uuid.uuid4().hex
+        if req.employee_id:
+            try:
+                owned = history.start_turn(req.employee_id, session_id, req.message)
+            except Exception:
+                log.exception("Could not persist chat turn for session %s", session_id)
+                raise HTTPException(status_code=503, detail="chat history is unavailable") from None
+            if not owned:
+                raise HTTPException(status_code=404, detail="conversation not found")
         config = tracing.run_config(session_id, req.channel, max_hops, tracing.make_handler(settings))
         inputs = {"messages": [("user", req.message)], "session_id": session_id, "channel": req.channel}
         try:
             state = compiled.invoke(inputs, config)
         except GraphRecursionError:
             log.error("recursion limit hit for session %s", session_id)
+            if req.employee_id:
+                try:
+                    history.finish_turn(
+                        req.employee_id,
+                        session_id,
+                        "I could not finish this automatically, so I'm handing it to a human engineer.",
+                    )
+                except Exception:
+                    log.exception("Could not persist escalation reply for session %s", session_id)
             return ChatResponse(
                 session_id=session_id, ticket_id=None, cache_hit=False, ticket_type=None, severity=None,
                 service=None, escalated_to_human=True, needs_voice_escalation=False,
@@ -176,6 +220,14 @@ def create_app(graph=None, settings: Settings | None = None) -> FastAPI:
         except Exception:
             log.exception("graph failed for session %s", session_id)
             raise HTTPException(status_code=500, detail="internal error while handling the request") from None
+        if req.employee_id:
+            try:
+                saved = history.finish_turn(req.employee_id, session_id, state.get("reply", ""))
+            except Exception:
+                log.exception("Could not persist chat reply for session %s", session_id)
+                raise HTTPException(status_code=503, detail="chat history is unavailable") from None
+            if not saved:
+                raise HTTPException(status_code=404, detail="conversation not found")
         return ChatResponse(
             session_id=session_id, ticket_id=state.get("ticket_id"), reply=state.get("reply", ""),
             ticket_type=state.get("ticket_type"), severity=state.get("severity"), service=state.get("service"),

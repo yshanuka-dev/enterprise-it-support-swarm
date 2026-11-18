@@ -133,18 +133,40 @@
         class="flex items-center gap-1.5 text-xs font-medium text-violet-600 bg-violet-50 hover:bg-violet-100 border border-violet-200 px-3 py-1.5 rounded-full transition">
         <i class="fa-solid fa-microphone text-xs"></i> Voice
       </button>
-      <button onclick="resetSession()"
-        class="text-xs font-medium text-gray-500 hover:text-gray-700 bg-gray-50 hover:bg-gray-100 border border-gray-200 px-3 py-1.5 rounded-full transition">
-        New chat
-      </button>
     </div>
   </header>
 
   <!-- ── Main layout ───────────────────────────────────────────────── -->
   <div class="flex-1 flex overflow-hidden">
 
+    <!-- Conversation history -->
+    <aside class="w-60 shrink-0 border-r border-gray-100 bg-gray-50 flex flex-col">
+      <div class="p-4 border-b border-gray-100 bg-white">
+        <div class="flex items-center justify-between mb-3">
+          <span class="text-xs font-semibold text-gray-500 uppercase tracking-wider">Your history</span>
+          <button onclick="resetSession()" title="Start a new chat"
+            class="w-7 h-7 rounded-lg border border-gray-200 text-gray-500 hover:text-violet-600 hover:border-violet-200 transition">
+            <i class="fa-solid fa-plus text-xs"></i>
+          </button>
+        </div>
+        <form onsubmit="setEmployeeId(event)" class="flex gap-1.5">
+          <input id="employee-id-input" type="text" inputmode="text" autocomplete="off"
+            placeholder="EMP-0001" aria-label="Employee ID"
+            class="min-w-0 flex-1 border border-gray-200 rounded-lg px-2.5 py-2 text-xs uppercase focus:outline-none focus:border-violet-400"/>
+          <button type="submit" class="rounded-lg bg-violet-600 hover:bg-violet-500 px-2.5 text-white text-xs font-medium">Use</button>
+        </form>
+        <p id="history-notice" class="mt-2 text-[10px] leading-relaxed text-amber-700">
+          Prototype only: IDs are not verified. Anyone can enter another ID and view its history. Do not store sensitive details.
+        </p>
+        <p id="history-error" class="hidden mt-2 text-[11px] text-red-600" role="status"></p>
+      </div>
+      <div id="history-list" class="flex-1 overflow-y-auto p-2 space-y-1">
+        <p class="px-2 py-3 text-xs text-gray-400">Enter an employee ID to load conversations.</p>
+      </div>
+    </aside>
+
     <!-- Left: Chat -->
-    <section class="flex flex-col w-1/2 border-r border-gray-100 bg-white">
+    <section class="flex flex-col flex-1 min-w-0 border-r border-gray-100 bg-white">
 
       <!-- Quick prompt chips -->
       <div class="px-5 py-3 border-b border-gray-50 flex flex-wrap gap-2 overflow-x-auto">
@@ -189,7 +211,7 @@
     </section>
 
     <!-- Right: Status panel -->
-    <section class="w-1/2 overflow-y-auto p-5 space-y-4 bg-gray-50">
+    <section class="w-[40%] min-w-[300px] overflow-y-auto p-5 space-y-4 bg-gray-50">
 
       <!-- Routing path -->
       <div class="bg-white rounded-2xl border border-gray-100 p-4 shadow-sm">
@@ -286,7 +308,8 @@
        JavaScript
   ══════════════════════════════════════════════════════════════════ -->
   <script>
-    let currentSessionId = 'sess-' + Math.random().toString(36).substring(2, 10);
+    let currentSessionId = null;
+    let currentEmployeeId = localStorage.getItem('incident-swarm-employee-id') || '';
     let phraseInterval = null;
 
     const PHRASES = [
@@ -299,23 +322,120 @@
     ];
 
     // ── Helpers ─────────────────────────────────────────────────
-    function setPrompt(text) {
-      document.getElementById('message-input').value = text;
-      document.getElementById('message-input').focus();
+    function showHistoryError(message) {
+      const el = document.getElementById('history-error');
+      el.innerText = message;
+      el.classList.toggle('hidden', !message);
     }
 
-    function resetSession() {
-      currentSessionId = 'sess-' + Math.random().toString(36).substring(2, 10);
+    async function setEmployeeId(event) {
+      event.preventDefault();
+      const value = document.getElementById('employee-id-input').value.trim().toUpperCase();
+      if (!/^EMP-\d{4}$/.test(value)) {
+        showHistoryError('Enter an employee ID like EMP-0001.');
+        return;
+      }
+      currentEmployeeId = value;
+      localStorage.setItem('incident-swarm-employee-id', value);
+      currentSessionId = null;
+      showHistoryError('');
+      clearConversation();
+      await loadHistory();
+    }
+
+    function clearConversation() {
       document.getElementById('messages-container').innerHTML = `
         <div class="flex items-start gap-3">
           <div class="w-7 h-7 rounded-full bg-gradient-to-br from-violet-400 to-indigo-500 flex items-center justify-center shrink-0 shadow-sm mt-0.5">
             <i class="fa-solid fa-robot text-white text-[9px]"></i>
           </div>
           <div class="msg-agent rounded-2xl rounded-tl-sm px-4 py-3 max-w-[80%] text-sm text-gray-700 leading-relaxed">
-            New conversation started — how can I help?
+            Hi there 👋 Tell me what's going wrong and I'll help resolve it.
           </div>
         </div>`;
       clearInspector();
+    }
+
+    async function loadHistory() {
+      const list = document.getElementById('history-list');
+      if (!currentEmployeeId) {
+        list.innerHTML = '<p class="px-2 py-3 text-xs text-gray-400">Enter an employee ID to load conversations.</p>';
+        return;
+      }
+      list.innerHTML = '<p class="px-2 py-3 text-xs text-gray-400">Loading history…</p>';
+      try {
+        const response = await fetch(`/chat/history?employee_id=${encodeURIComponent(currentEmployeeId)}`);
+        if (!response.ok) throw new Error(`History request failed (${response.status}).`);
+        const data = await response.json();
+        list.innerHTML = '';
+        if (!data.conversations.length) {
+          list.innerHTML = '<p class="px-2 py-3 text-xs text-gray-400">No conversations yet.</p>';
+          return;
+        }
+        data.conversations.forEach(conversation => {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'w-full text-left px-3 py-2.5 rounded-xl hover:bg-white text-xs text-gray-700 transition truncate';
+          button.dataset.sessionId = conversation.session_id;
+          button.innerText = conversation.title;
+          button.title = conversation.title;
+          button.onclick = () => openConversation(conversation.session_id);
+          if (conversation.session_id === currentSessionId) button.classList.add('bg-white', 'text-violet-700', 'shadow-sm');
+          list.appendChild(button);
+        });
+      } catch (error) {
+        list.innerHTML = '<p class="px-2 py-3 text-xs text-red-500">Could not load history.</p>';
+        showHistoryError(error.message);
+      }
+    }
+
+    async function openConversation(sessionId) {
+      if (!currentEmployeeId) return;
+      showHistoryError('');
+      try {
+        const url = `/chat/history/${encodeURIComponent(sessionId)}?employee_id=${encodeURIComponent(currentEmployeeId)}`;
+        const response = await fetch(url);
+        if (!response.ok) throw new Error(response.status === 404 ? 'Conversation not found for this employee ID.' : `Could not load conversation (${response.status}).`);
+        const conversation = await response.json();
+        currentSessionId = conversation.session_id;
+        const container = document.getElementById('messages-container');
+        container.innerHTML = '';
+        conversation.messages.forEach(message => appendHistoryMessage(message));
+        if (!conversation.messages.length) clearConversation();
+        clearInspector();
+        await loadHistory();
+      } catch (error) {
+        showHistoryError(error.message);
+      }
+    }
+
+    function appendHistoryMessage(message) {
+      const container = document.getElementById('messages-container');
+      const row = document.createElement('div');
+      if (message.role === 'user') {
+        row.className = 'flex justify-end gap-2 items-end';
+        row.innerHTML = `<div class="msg-user rounded-2xl rounded-br-sm px-4 py-3 max-w-[78%] text-sm leading-relaxed shadow-sm">${escapeHtml(message.content)}</div>`;
+      } else {
+        row.className = 'flex items-start gap-3';
+        row.innerHTML = `
+          <div class="w-7 h-7 rounded-full bg-gradient-to-br from-violet-400 to-indigo-500 flex items-center justify-center shrink-0 shadow-sm mt-0.5">
+            <i class="fa-solid fa-robot text-white text-[9px]"></i>
+          </div>
+          <div class="msg-agent rounded-2xl rounded-tl-sm px-4 py-3 max-w-[82%] text-sm text-gray-700 leading-relaxed">${formatMarkdown(message.content)}</div>`;
+      }
+      container.appendChild(row);
+      container.scrollTop = container.scrollHeight;
+    }
+
+    function setPrompt(text) {
+      document.getElementById('message-input').value = text;
+      document.getElementById('message-input').focus();
+    }
+
+    function resetSession() {
+      currentSessionId = null;
+      clearConversation();
+      loadHistory();
     }
 
     function clearInspector() {
@@ -356,6 +476,11 @@
       const input = document.getElementById('message-input');
       const text = input.value.trim();
       if (!text) return;
+      if (!currentEmployeeId) {
+        showHistoryError('Enter your employee ID before starting a chat.');
+        document.getElementById('employee-id-input').focus();
+        return;
+      }
       const channel = document.getElementById('voice-channel-toggle').checked ? 'voice' : 'chat';
       input.value = '';
       document.getElementById('send-btn').disabled = true;
@@ -368,14 +493,20 @@
         const r = await fetch('/chat', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ message: text, session_id: currentSessionId, channel })
+          body: JSON.stringify({ message: text, session_id: currentSessionId, employee_id: currentEmployeeId, channel })
         });
+        if (!r.ok) {
+          const error = await r.json();
+          throw new Error(error.detail || `Request failed (${r.status}).`);
+        }
         const data = await r.json();
+        currentSessionId = data.session_id;
         const ms = Math.round(performance.now() - t0);
         clearInterval(phraseInterval);
         document.getElementById(loadId)?.remove();
         appendAgentReply(data);
         updateInspector(data, ms);
+        loadHistory();
       } catch (err) {
         clearInterval(phraseInterval);
         document.getElementById(loadId)?.remove();
@@ -661,6 +792,9 @@
       document.getElementById('mute-btn').innerHTML = '<i class="fa-solid fa-microphone text-gray-600 text-lg"></i>';
       document.getElementById('voice-overlay').classList.add('hidden');
     }
+
+    document.getElementById('employee-id-input').value = currentEmployeeId;
+    if (currentEmployeeId) loadHistory();
   </script>
 </body>
 </html>
